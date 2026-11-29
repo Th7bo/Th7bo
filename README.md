@@ -1,4 +1,4 @@
-<picture><source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg" /><img src="assets/header-light.svg" alt="Thibo — tools, Minecraft mods and web apps" width="100%" /></picture>
+<picture><source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/th7bo/th7bo/output/header-dark-still.svg" /><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/th7bo/th7bo/output/header-light-still.svg" /><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/th7bo/th7bo/output/header-dark.svg" /><img src="https://raw.githubusercontent.com/th7bo/th7bo/output/header-light.svg" alt="Thibo (th7bo): a rotating ASCII globe written with my repository names, ringed by the languages they use" width="100%" /></picture>
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/th7bo/th7bo/output/languages-dark.svg" /><img src="https://raw.githubusercontent.com/th7bo/th7bo/output/languages-light.svg" alt="Top languages" width="100%" /></picture>
 

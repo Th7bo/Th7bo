@@ -21,6 +21,11 @@ jobs:
         with:
           node-version: 22
 
+      - name: Globe header
+        run: node scripts/globe.mjs "${{ github.repository_owner }}" dist
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Top languages
         run: node scripts/languages.mjs "${{ github.repository_owner }}" dist
         env:
