@@ -13,13 +13,20 @@ permissions:
 jobs:
   generate:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Install globe renderer (Chromium, ffmpeg, JetBrains Mono)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ffmpeg fonts-jetbrains-mono
+          npm install --no-save --no-audit --no-fund playwright@1.63.0
+          npx playwright install --with-deps chromium
 
       - name: Globe header
         run: node scripts/globe.mjs "${{ github.repository_owner }}" dist
@@ -39,7 +46,16 @@ jobs:
             dist/snake-light.svg?palette=github-light&color_snake=#c2570c&color_dots=#ebedf0,#ffd8b0,#ffb066,#e8780f,#c2570c
             dist/snake-dark.svg?palette=github-dark&color_snake=#ffb35c&color_dots=#161b22,#4a2a0c,#8a4a12,#d9640b,#ffb35c
 
+      # Runs on other branches are dry runs: the result is attached to the run instead.
+      - name: Upload preview
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: profile-assets
+          path: dist
+
       - name: Publish to output branch
+        if: github.ref == 'refs/heads/main'
         uses: crazy-max/ghaction-github-pages@v4
         with:
           target_branch: output

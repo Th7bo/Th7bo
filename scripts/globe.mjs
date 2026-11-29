@@ -1,11 +1,19 @@
-// Builds header-{dark,light}.svg: a rotating ASCII globe whose surface is written
-// with the owner's public repo names, ringed by the languages those repos use.
-// GitHub READMEs can't run code, so every frame is pre-rendered here and the SVG
-// steps through them with CSS.
+// Builds header-{dark,light}.gif (+ -still.png): a rotating ASCII globe whose
+// surface is written with the owner's public repo names, ringed by the languages
+// those repos use.
 //
+// Each frame is laid out as SVG, photographed in headless Chromium with a fixed
+// font and encoded with ffmpeg. Rendering once here, instead of shipping an
+// animated SVG, keeps every browser's font metrics and SMIL quirks out of it.
+//
+// Needs: playwright (+ chromium), ffmpeg, and the JetBrains Mono font installed.
 // Usage: GITHUB_TOKEN=... node scripts/globe.mjs <owner> <outDir>
 //        REPOS_JSON=repos.json node scripts/globe.mjs <owner> <outDir>   (offline)
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const [owner = "th7bo", outDir = "dist"] = process.argv.slice(2);
 
@@ -47,13 +55,14 @@ const langs = Object.entries(langCount).sort((a, b) => b[1] - a[1] || a[0].local
 
 const W = 900, H = 280;
 const G = { x: 676, y: 140, r: 104 };          // globe centre and radius, px
-const FS = 8, CW = FS * 0.6, CH = FS;          // glyph cell of the globe grid
+const FS = 10, CW = FS * 0.6, CH = FS;         // glyph cell of the globe grid
 const PITCH = 0.38;                            // north pole tipped toward the viewer, rad
 const RING = { r: 1.62, pitch: 0.3, roll: -0.18 };
 const RC = G.r / CW;                           // globe radius in columns
 const N = Math.round(2 * Math.PI * RC);        // loop frames: equator moves ~1 column per frame
-const K = 26;                                  // intro (bloom) frames
-const FD = 1 / 12;                             // seconds per frame
+const FPS = 12;
+const FONT = "JetBrains Mono";                 // 0.6em advance, matching CW
+const MAX_GIF = 4.5 * 1024 * 1024;             // GitHub's image proxy reportedly drops files over ~5 MB
 
 // Grid covering the globe and the ring, centred on the globe.
 const COLS = Math.ceil((2 * RING.r * G.r + 4 * CW) / CW);
@@ -128,7 +137,7 @@ const ringDots = "·  ".repeat(Math.round((2 * Math.PI * RR * 1.09) / CW / 3));
 // ---------------------------------------------------------------- frames
 
 // Returns one frame as layer -> row -> [[col, char]].
-function frame(spin, ringSpin, reveal = 1) {
+function frame(spin, ringSpin) {
   const cells = new Map(); // key -> { layer, ch, z }
   const cs = Math.cos(spin), sn = Math.sin(spin), cp = Math.cos(PITCH), sp = Math.sin(PITCH);
   for (let r = 0; r < ROWS; r++) {
@@ -136,7 +145,6 @@ function frame(spin, ringSpin, reveal = 1) {
       const dx = (X0 + (c + 0.5) * CW - G.x) / G.r, dy = (G.y - (Y0 + (r + 0.5) * CH)) / G.r;
       const d2 = dx * dx + dy * dy;
       if (d2 >= 1) continue;
-      if (reveal < 1 && hash3(c, r, 99) > reveal) continue;
       const z = Math.sqrt(1 - d2);
       // view -> body: undo the pitch, then undo the spin.
       const y1 = dy * cp + z * sp, z1 = -dy * sp + z * cp;
@@ -159,7 +167,7 @@ function frame(spin, ringSpin, reveal = 1) {
   for (const [text, radius, spinMul] of [[ringText, RR, 1], [ringDots, RR * 1.09, -1]]) {
     const L = text.length;
     for (let j = 0; j < L; j++) {
-      if (text[j] === " " || j / L > reveal) continue;
+      if (text[j] === " ") continue;
       const a = (2 * Math.PI * j) / L + ringSpin * spinMul;
       const x = -Math.cos(a) * radius, zr = Math.sin(a) * radius;
       const y = -zr * ps, z = zr * pc;                       // pitch about x
@@ -187,6 +195,8 @@ function frame(spin, ringSpin, reveal = 1) {
 
 const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const n1 = (v) => +v.toFixed(1);
+// textLength pins every row to its exact grid width, so layers sharing a row can't drift.
+const row = (x, y, s, w) => `<text x="${n1(x)}" y="${n1(y)}" textLength="${n1(s.length * w)}" lengthAdjust="spacing">${esc(s)}</text>`;
 
 function rowsMarkup(rows) {
   let s = "";
@@ -195,32 +205,20 @@ function rowsMarkup(rows) {
     const c0 = cells[0][0], c1 = cells[cells.length - 1][0];
     const line = Array(c1 - c0 + 1).fill(" ");
     for (const [c, ch] of cells) line[c - c0] = ch;
-    // No textLength here: it makes browsers redo per-glyph layout on every tick
-    // (~4x the CPU). Alignment relies on the 0.6em-advance font stack instead.
-    s += `<text x="${n1(X0 + c0 * CW)}" y="${n1(Y0 + r * CH + CH * 0.8)}">${esc(line.join(""))}</text>`;
+    s += row(X0 + c0 * CW, Y0 + r * CH + CH * 0.8, line.join(""), CW);
   }
   return s;
 }
-// Frames are switched with SMIL `display`, so hidden frames cost no layout or paint.
-// (CSS visibility keeps all ~160 frames in the render tree: ~3x the CPU.)
-function frameMarkup(f, cls, timing) {
-  return (timing ? `<g class="${cls}" display="none">${timing}` : "<g>") +
-    `<g fill="url(#sea)">${rowsMarkup(f.sea)}</g><g fill="url(#land)">${rowsMarkup(f.land)}</g>` +
-    `<g class="rb">${rowsMarkup(f.back)}</g><g class="rf">${rowsMarkup(f.front)}</g></g>`;
-}
-const sec = (v) => `${v.toFixed(3)}s`;
-const introTiming = (k) => `<set attributeName="display" to="inline" begin="${sec(k * FD)}" dur="${sec(FD)}"/>`;
-const loopTiming = (i) => `<animate attributeName="display" values="inline;none" keyTimes="0;${(1 / N).toFixed(6)}" calcMode="discrete" dur="${sec(N * FD)}" begin="${sec((K + i) * FD)}" repeatCount="indefinite"/>`;
 
-const easeOut = (t) => 1 - Math.pow(1 - Math.min(1, Math.max(0, t)), 3);
 const spinAt = (i) => (-2 * Math.PI * i) / N;     // negative: surface scrolls left like a ticker
 const ringAt = (i) => (2 * Math.PI * i) / N;      // ring counter-rotates once per loop
-const frames = [];
-for (let k = 0; k < K; k++) frames.push(frameMarkup(frame(spinAt(k - K), ringAt(k - K), easeOut((k + 1) / K)), "fr", introTiming(k)));
-for (let i = 0; i < N; i++) frames.push(frameMarkup(frame(spinAt(i), ringAt(i)), i ? "fr" : "fr f0", loopTiming(i)));
-const stillFrame = frameMarkup(frame(spinAt(Math.round(N * 0.3)), ringAt(Math.round(N * 0.3))), "", "");
+const frames = Array.from({ length: N }, (_, i) => {
+  const f = frame(spinAt(i), ringAt(i));
+  return `<g class="fr" id="f${i}" display="none"><g fill="url(#sea)">${rowsMarkup(f.sea)}</g><g fill="url(#land)">${rowsMarkup(f.land)}</g>` +
+    `<g class="rb">${rowsMarkup(f.back)}</g><g class="rf">${rowsMarkup(f.front)}</g></g>`;
+});
 
-// ---------------------------------------------------------------- page
+// ---------------------------------------------------------------- scene
 
 const PIX = {
   T: ["#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."],
@@ -230,41 +228,27 @@ const PIX = {
   O: [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
 };
 function titleRows(word, fill, dx = 0, dy = 0) {
-  const TS = 11, TW = TS * 0.6, src = word;
+  const TS = 11, TW = TS * 0.6;
   const lines = Array.from({ length: 7 }, () => []);
-  [...word].forEach((ch, li) => PIX[ch].forEach((row, y) => {
-    lines[y].push(...[...row].flatMap((p) => (p === "#" ? [fill, fill] : [" ", " "])), li < word.length - 1 ? [" ", " "] : []);
+  [...word].forEach((ch, li) => PIX[ch].forEach((r, y) => {
+    lines[y].push(...[...r].flatMap((p) => (p === "#" ? [fill, fill] : [" ", " "])), li < word.length - 1 ? [" ", " "] : []);
   }));
   let i = 0;
   return lines.map((cols, y) => {
-    const s = cols.flat().map((c) => (c === " " ? " " : fill === "*" ? src[i++ % src.length] : c)).join("");
-    return `<text x="${44 + dx * TW}" y="${78 + (y + dy) * TS}">${esc(s)}</text>`;
-  }).join("");
-}
-
-function typewriter(t, still) {
-  const SLOT = 4, CYCLE = SLOT * TAGLINES.length, FS2 = 15, TW = FS2 * 0.6, X = 66, Y = 204;
-  if (still) return `<text x="${X}" y="${Y}" font-size="${FS2}" fill="${t.fg}">${esc(TAGLINES[0])}</text>`;
-  return TAGLINES.map((line, p) => {
-    const vals = [0], times = [0];
-    const s0 = p * SLOT + 0.15;
-    for (let c = 1; c <= line.length; c++) { vals.push(n1(c * TW + 1)); times.push((s0 + c * 0.045) / CYCLE); }
-    vals.push(0); times.push((p * SLOT + SLOT - 0.25) / CYCLE);
-    if (times.at(-1) < 1) { vals.push(0); times.push(1); }
-    return `<clipPath id="t${p}"><rect x="${X}" y="${Y - 16}" width="0" height="22"><animate attributeName="width" values="${vals.join(";")}" keyTimes="${times.map((v) => +v.toFixed(4)).join(";")}" calcMode="discrete" dur="${CYCLE}s" begin="1.4s" repeatCount="indefinite"/></rect></clipPath>` +
-      `<text x="${X}" y="${Y}" font-size="${FS2}" fill="${t.fg}" clip-path="url(#t${p})">${esc(line)}</text>`;
+    const s = cols.flat().map((c) => (c === " " ? " " : fill === "*" ? word[i++ % word.length] : c)).join("");
+    return row(44 + dx * TW, 78 + (y + dy) * TS, s, TW);
   }).join("");
 }
 
 function stars(t) {
   let s = "";
-  for (let i = 0; s.split("<text").length < 46 && i < 2000; i++) {
+  for (let i = 0, n = 0; n < 45 && i < 2000; i++) {
     const x = 20 + hash3(i, 1, 5) * (W - 40), y = 18 + hash3(i, 2, 5) * (H - 36);
     if (x < 470 && y > 40) continue;                                   // keep the text side calm
     if (Math.hypot(x - G.x, (y - G.y) * 1.1) < G.r * 1.12) continue;   // not behind the globe
     const ch = ".·.·+*"[Math.floor(hash3(i, 3, 5) * 6)];
-    const tw = hash3(i, 4, 5) < 0.4 ? ` class="tw" style="animation-delay:-${(hash3(i, 6, 5) * 5).toFixed(1)}s"` : "";
-    s += `<text x="${n1(x)}" y="${n1(y)}" fill="${t.star}" fill-opacity="${(0.25 + hash3(i, 7, 5) * 0.5).toFixed(2)}"${tw}>${ch}</text>`;
+    s += `<text x="${n1(x)}" y="${n1(y)}" fill="${t.star}" fill-opacity="${(0.25 + hash3(i, 7, 5) * 0.5).toFixed(2)}">${ch}</text>`;
+    n++;
   }
   return s;
 }
@@ -275,73 +259,103 @@ const THEMES = {
     disc: ["#121c2b", "#0d1117"], halo: "#4f8bd6", glow: "#ffb35c",
     land: ["#fff4e0", "#ffc078", "#f08a24", "#a34f0c", "#4a2a0c"],
     sea: ["#dbe8ff", "#8db4ec", "#4677bd", "#24426c", "#16243a"],
-    ring: ["#4a515b", "#e6edf3"],
-    title: ["#ffb35c", "#fff4e0"], shadow: "#4a2a0c",
+    ring: ["#4a515b", "#e6edf3"], title: "#ffb35c", shadow: "#4a2a0c",
   },
   light: {
     bg: "#ffffff", border: "#d1d9e0", fg: "#1f2328", muted: "#59636e", accent: "#c2570c", star: "#59636e",
     disc: ["#eef3f9", "#ffffff"], halo: "#3b6ea5", glow: "#c2570c",
     land: ["#ffb066", "#f08a24", "#c2570c", "#8a3a06", "#5b2a0a"],
     sea: ["#a9c7ee", "#6c97cf", "#3b6ea5", "#24466f", "#183150"],
-    ring: ["#c4ccd4", "#3d444d"],
-    title: ["#c2570c", "#ffb066"], shadow: "#ffd8b0",
+    ring: ["#c4ccd4", "#3d444d"], title: "#c2570c", shadow: "#ffd8b0",
   },
 };
 
-// still = no motion at all; served to visitors with prefers-reduced-motion via <picture>.
-function render(t, still = false) {
+// One SVG holding every frame (hidden) and every tagline (hidden); the
+// rasterizer shows one of each per screenshot.
+function scene(t) {
   const stops = (cs) => cs.map((c, i) => `<stop offset="${[0, 0.28, 0.55, 0.82, 1][i]}" stop-color="${c}"/>`).join("");
   const hx = G.x - G.r * 0.42, hy = G.y - G.r * 0.48, hr = G.r * 1.55;
-  const intro = (K * FD).toFixed(3);
   const date = new Date().toISOString().slice(0, 10);
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" xml:space="preserve" role="img" aria-label="TH7BO — ${esc(TAGLINES.join(", "))}. An ASCII globe written with ${repos.length} repository names.">
+  const tagW = 15 * 0.6;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
 <defs>
 <radialGradient id="land" gradientUnits="userSpaceOnUse" cx="${n1(hx)}" cy="${n1(hy)}" r="${n1(hr)}">${stops(t.land)}</radialGradient>
 <radialGradient id="sea" gradientUnits="userSpaceOnUse" cx="${n1(hx)}" cy="${n1(hy)}" r="${n1(hr)}">${stops(t.sea)}</radialGradient>
 <radialGradient id="disc" gradientUnits="userSpaceOnUse" cx="${n1(hx)}" cy="${n1(hy)}" r="${n1(hr)}"><stop offset="0" stop-color="${t.disc[0]}"/><stop offset="1" stop-color="${t.disc[1]}"/></radialGradient>
 <radialGradient id="halo" gradientUnits="userSpaceOnUse" cx="${G.x}" cy="${G.y}" r="${n1(G.r * 1.35)}"><stop offset=".7" stop-color="${t.halo}" stop-opacity="0"/><stop offset=".76" stop-color="${t.halo}" stop-opacity=".22"/><stop offset="1" stop-color="${t.halo}" stop-opacity="0"/></radialGradient>
 <radialGradient id="glow" cx="22%" cy="35%" r="55%"><stop offset="0" stop-color="${t.glow}" stop-opacity=".13"/><stop offset="1" stop-color="${t.glow}" stop-opacity="0"/></radialGradient>
-<linearGradient id="title" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="420" y2="0"><stop offset=".35" stop-color="${t.title[0]}"/><stop offset=".5" stop-color="${t.title[still ? 0 : 1]}"/><stop offset=".65" stop-color="${t.title[0]}"/>${still ? "" : `<animateTransform attributeName="gradientTransform" type="translate" values="-460 0;460 0;460 0" keyTimes="0;.35;1" dur="7s" begin="2s" repeatCount="indefinite"/>`}</linearGradient>
 <clipPath id="card"><rect width="${W}" height="${H}" rx="12"/></clipPath>
 </defs>
 <style>
-/* every font here has a 0.6em advance; Consolas (0.55em) is left out on purpose */
-text{font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,"DejaVu Sans Mono","Liberation Mono","Lucida Console","Courier New",monospace;white-space:pre}
+text{font-family:"${FONT}",monospace;white-space:pre}
 .gl text{font-size:${FS}px}.rb{fill:${t.ring[0]}}.rf{fill:${t.ring[1]};font-weight:700}
-.bloom{transform-origin:${G.x}px ${G.y}px;animation:bloom ${intro}s cubic-bezier(.2,.8,.3,1) both}
-@keyframes bloom{0%{transform:scale(.15);opacity:0}30%{opacity:1}100%{transform:none;opacity:1}}
-.rise{animation:rise .7s cubic-bezier(.3,1.3,.5,1) both}
-@keyframes rise{0%{transform:translateY(14px);opacity:0}100%{transform:none;opacity:1}}
-.tw{animation:tw 5s ease-in-out infinite}
-@keyframes tw{0%,100%{opacity:1}50%{opacity:.15}}
-${still ? "*{animation:none!important}" : "@media (prefers-reduced-motion:reduce){.bloom,.rise,.tw{animation:none}.fr{display:none!important}.f0{display:inline!important}}"}
 </style>
 <g clip-path="url(#card)">
 <rect width="${W}" height="${H}" fill="${t.bg}"/>
 <rect width="${W}" height="${H}" fill="url(#glow)"/>
 <g font-size="9">${stars(t)}</g>
-<g class="bloom">
 <circle cx="${G.x}" cy="${G.y}" r="${n1(G.r * 1.35)}" fill="url(#halo)"/>
 <circle cx="${G.x}" cy="${G.y}" r="${G.r}" fill="url(#disc)"/>
 <g class="gl">
-${still ? stillFrame : frames.join("\n")}
+${frames.join("\n")}
 </g>
-</g>
-<g class="rise" style="animation-delay:.15s"><text x="44" y="50" font-size="13" fill="${t.muted}">~/${esc(owner.toLowerCase())} <tspan fill="${t.accent}">$</tspan> ./globe --repos ${repos.length}</text></g>
-<g class="rise" style="animation-delay:.3s" font-size="11" font-weight="700"><g fill="${t.shadow}">${titleRows("TH7BO", "/", 1, 0.5)}</g><g fill="url(#title)">${titleRows("TH7BO", "*")}</g></g>
-<g class="rise" style="animation-delay:.6s"><text x="44" y="204" font-size="15" fill="${t.accent}">❯</text>${typewriter(t, still)}</g>
-<g class="rise" style="animation-delay:.8s"><text x="44" y="238" font-size="12" fill="${t.muted}">${repos.length} repos in orbit · ${langs.length} languages · synced ${date}</text></g>
+<text x="44" y="50" font-size="13" fill="${t.muted}">~/${esc(owner.toLowerCase())} <tspan fill="${t.accent}">$</tspan> ./globe --repos ${repos.length}</text>
+<g font-size="11" font-weight="700"><g fill="${t.shadow}">${titleRows("TH7BO", "/", 1, 0.5)}</g><g fill="${t.title}">${titleRows("TH7BO", "*")}</g></g>
+<text x="44" y="204" font-size="15" fill="${t.accent}">❯</text>
+${TAGLINES.map((line, p) => `<g class="tag" id="t${p}" display="none" font-size="15" fill="${t.fg}">${row(66, 204, line, tagW)}</g>`).join("")}
+<text x="44" y="238" font-size="12" fill="${t.muted}">${repos.length} repos in orbit · ${langs.length} languages · synced ${date}</text>
 </g>
 <rect x=".5" y=".5" width="${W - 1}" height="${H - 1}" rx="12" fill="none" stroke="${t.border}"/>
-</svg>
-`;
+</svg>`;
 }
 
+// ---------------------------------------------------------------- rasterize
+
+// createRequire so a globally installed playwright (NODE_PATH) also resolves.
+const { chromium } = createRequire(import.meta.url)("playwright");
+const browser = await chromium.launch();
+const work = await mkdtemp(join(tmpdir(), "globe-"));
 await mkdir(outDir, { recursive: true });
-for (const [name, theme] of Object.entries(THEMES)) {
-  for (const [file, svg] of [[`header-${name}.svg`, render(theme)], [`header-${name}-still.svg`, render(theme, true)]]) {
-    await writeFile(`${outDir}/${file}`, svg);
-    console.log(`${file.padEnd(24)} ${(svg.length / 1024).toFixed(0).padStart(4)} KB`);
+try {
+  for (const [name, theme] of Object.entries(THEMES)) {
+    const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: 1 });
+    // Opaque page in the card colour: GIF transparency would stop ffmpeg storing only
+    // the changed rectangle of each frame (~5x larger file).
+    await page.setContent(`<!doctype html><body style="margin:0;background:${theme.bg}">${scene(theme)}</body>`);
+    // Fail loudly rather than silently render in a fallback font.
+    const width = await page.evaluate((font) => {
+      const c = document.createElement("canvas").getContext("2d");
+      c.font = `100px "${font}", serif`;
+      return c.measureText("iiiii").width;
+    }, FONT);
+    if (Math.abs(width - 300) > 1) throw new Error(`${FONT} is not installed (measured ${width}px, expected 300px)`);
+
+    const dir = join(work, name);
+    await mkdir(dir);
+    const svg = await page.$("svg");
+    for (let i = 0; i < N; i++) {
+      await page.evaluate(([i, p]) => {
+        for (const el of document.querySelectorAll(".fr,.tag")) el.removeAttribute("style");
+        document.getElementById(`f${i}`).style.display = "inline";
+        document.getElementById(`t${p}`).style.display = "inline";
+      }, [i, Math.floor((i * TAGLINES.length) / N)]);
+      await svg.screenshot({ path: join(dir, `f${String(i).padStart(4, "0")}.png`) });
+    }
+    await page.close();
+
+    const gif = join(outDir, `header-${name}.gif`), still = join(outDir, `header-${name}-still.png`);
+    const frames = ["-framerate", String(FPS), "-i", join(dir, "f%04d.png")];
+    execFileSync("ffmpeg", ["-v", "error", "-y", ...frames, "-vf", "palettegen=max_colors=256:stats_mode=full", join(dir, "pal.png")]);
+    execFileSync("ffmpeg", ["-v", "error", "-y", ...frames, "-i", join(dir, "pal.png"),
+      "-lavfi", "paletteuse=dither=none:diff_mode=rectangle", "-loop", "0", gif]);
+    await copyFile(join(dir, "f0000.png"), still);
+
+    const size = (await stat(gif)).size;
+    console.log(`header-${name}.gif  ${(size / 1024).toFixed(0)} KB   header-${name}-still.png  ${((await stat(still)).size / 1024).toFixed(0)} KB`);
+    if (size > MAX_GIF) throw new Error(`header-${name}.gif is ${(size / 1048576).toFixed(1)} MB, over the ${(MAX_GIF / 1048576).toFixed(1)} MB budget`);
   }
+} finally {
+  await browser.close();
+  await rm(work, { recursive: true, force: true });
 }
-console.log(`${repos.length} repos, ${langs.length} languages, ${K} intro + ${N} loop frames`);
+console.log(`${repos.length} repos, ${langs.length} languages, ${N} frames at ${FPS} fps`);
